@@ -187,6 +187,70 @@ export default function PDFViewer({ file, className }: PDFViewerProps) {
     setScale(1.0);
   };
 
+  // Heurística para evaluar si el texto es útil (evita falsos vacíos)
+  const isMeaningfulText = (t: string) => {
+    const s = (t || '').replace(/\s+/g, ' ').trim();
+    const len = s.length;
+    if (len < 100) return false; // muy corto
+    const alphaNum = (s.match(/[A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9]/g) || []).length;
+    const ratio = alphaNum / len;
+    return ratio > 0.2; // densidad mínima de caracteres significativos
+  };
+
+  // Cache de texto por página para acelerar búsquedas sucesivas
+  const pageTextCacheRef = useRef<Map<number, string>>(new Map());
+  // Cache de cajas OCR por página para resaltar coincidencias cuando no hay capa de texto
+  const ocrWordBoxesRef = useRef<Map<number, { words: any[]; width: number; height: number; scale: number }>>(new Map());
+
+  // Obtiene texto nativo de la página; si es insuficiente, aplica OCR a esa página
+  const getPageTextWithFallback = async (page: any, pageNumber: number): Promise<string> => {
+    try {
+      const textContent = await page.getTextContent({ normalizeWhitespace: true, disableCombineTextItems: true });
+      let currentLine = '';
+      const pageLines: string[] = [];
+      for (const item of textContent.items as any[]) {
+        const str = (item && item.str) ? String(item.str) : '';
+        if (!str) continue;
+        currentLine += str;
+        if ((item as any).hasEOL) {
+          pageLines.push(currentLine.trim());
+          currentLine = '';
+        } else {
+          currentLine += ' ';
+        }
+      }
+      if (currentLine.trim()) pageLines.push(currentLine.trim());
+      const nativeText = pageLines.join('\n').trim();
+      if (isMeaningfulText(nativeText)) return nativeText;
+    } catch {
+      // Ignorar y pasar a OCR
+    }
+
+    // Fallback a OCR por página
+    try {
+      const Tesseract = await loadTesseract();
+      const ocrScale = 2;
+      const viewport = page.getViewport({ scale: ocrScale });
+      const dataUrl = await renderPageToDataURL(page, ocrScale);
+      let result: any;
+      try {
+        result = await Tesseract.recognize(dataUrl, 'spa', { logger: () => {} });
+      } catch {
+        result = await Tesseract.recognize(dataUrl, 'eng', { logger: () => {} });
+      }
+      // Almacena las palabras y dimensiones para resaltar por OCR
+      const words = (result?.data?.words || []).map((w: any) => ({
+        text: w.text || '',
+        bbox: w.bbox || w.line?.bbox || { x0: 0, y0: 0, x1: 0, y1: 0 }
+      }));
+      ocrWordBoxesRef.current.set(pageNumber, { words, width: viewport.width, height: viewport.height, scale: ocrScale });
+      return (result?.data?.text || '').trim();
+    } catch (err) {
+      console.warn('OCR falló en búsqueda para una página:', err);
+      return '';
+    }
+  };
+
   const searchInPDF = async () => {
     if (!pdfDocument || !searchText.trim()) {
       setSearchResults([]);
@@ -201,10 +265,12 @@ export default function PDFViewer({ file, className }: PDFViewerProps) {
     try {
       for (let i = 1; i <= numPages; i++) {
         const page = await pdfDocument.getPage(i);
-        const textContent = await page.getTextContent();
-        const pageText = textContent.items
-          .map((item: any) => item.str)
-          .join(" ");
+        // Usa caché si existe
+        let pageText = pageTextCacheRef.current.get(i) || '';
+        if (!pageText || !isMeaningfulText(pageText)) {
+          pageText = await getPageTextWithFallback(page, i);
+          if (pageText) pageTextCacheRef.current.set(i, pageText);
+        }
 
         const searchLower = searchText.toLowerCase();
         let index = 0;
@@ -1281,7 +1347,7 @@ ${text}`
                     </div>
                   }
                 >
-                  <div className="shadow-lg rounded-lg overflow-hidden bg-white">
+                  <div className="shadow-lg rounded-lg overflow-hidden bg-white relative">
                     <Page
                       pageNumber={pageNumber}
                       scale={scale}
@@ -1303,6 +1369,42 @@ ${text}`
                         }
                       }}
                     />
+                    {/* Capa de resaltado por OCR cuando no hay capa de texto útil */}
+                    {highlightText && (() => {
+                      const entry = ocrWordBoxesRef.current.get(pageNumber);
+                      if (!entry) return null;
+                      const searchLower = highlightText.toLowerCase();
+                      const matches = entry.words.filter((w: any) => (w.text || '').toLowerCase().includes(searchLower));
+                      if (matches.length === 0) return null;
+                      const w = entry.width;
+                      const h = entry.height;
+                      return (
+                        <div className="absolute inset-0 pointer-events-none">
+                          {matches.map((m: any, idx: number) => {
+                            const { x0, y0, x1, y1 } = m.bbox || { x0: 0, y0: 0, x1: 0, y1: 0 };
+                            const left = (x0 / w) * 100;
+                            const top = (y0 / h) * 100;
+                            const width = ((x1 - x0) / w) * 100;
+                            const height = ((y1 - y0) / h) * 100;
+                            return (
+                              <div
+                                key={`ocr-hl-${idx}`}
+                                style={{
+                                  position: 'absolute',
+                                  left: `${left}%`,
+                                  top: `${top}%`,
+                                  width: `${width}%`,
+                                  height: `${height}%`,
+                                  backgroundColor: 'rgba(255, 215, 0, 0.35)',
+                                  border: '2px solid #ffd700',
+                                  borderRadius: '2px'
+                                }}
+                              />
+                            );
+                          })}
+                        </div>
+                      );
+                    })()}
                   </div>
                 </Document>
               </>
